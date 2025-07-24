@@ -1,17 +1,28 @@
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::process::Stdio;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Child;
+use tokio::time::timeout;
+use tracing::{debug, info, error, instrument, warn};
 
 use crate::analyzer::protocol::*;
 
 fn get_rust_analyzer_path() -> String {
-    std::env::var("RUST_ANALYZER_PATH").unwrap_or_else(|_| {
-        // Default to ~/.cargo/bin/rust-analyzer
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        format!("{home}/.cargo/bin/rust-analyzer")
-    })
+    match std::env::var("RUST_ANALYZER_PATH") {
+        Ok(path) => {
+            debug!("Using rust-analyzer from RUST_ANALYZER_PATH: {}", path);
+            path
+        }
+        Err(_) => {
+            // Default to ~/.cargo/bin/rust-analyzer
+            let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+            let path = format!("{home}/.cargo/bin/rust-analyzer");
+            debug!("Using default rust-analyzer path: {}", path);
+            path
+        }
+    }
 }
 
 pub struct RustAnalyzerClient {
@@ -28,6 +39,7 @@ impl Default for RustAnalyzerClient {
 
 impl RustAnalyzerClient {
     pub fn new() -> Self {
+        debug!("Creating new RustAnalyzerClient");
         Self {
             process: None,
             request_id: 0,
@@ -35,27 +47,77 @@ impl RustAnalyzerClient {
         }
     }
 
+    #[instrument(skip(self))]
     pub async fn start(&mut self) -> Result<()> {
+        info!("Starting rust-analyzer process");
         let rust_analyzer_path = get_rust_analyzer_path();
-        let child = tokio::process::Command::new(&rust_analyzer_path)
+        
+        // Check if rust-analyzer exists
+        if !std::path::Path::new(&rust_analyzer_path).exists() {
+            error!("rust-analyzer not found at: {}", rust_analyzer_path);
+            return Err(anyhow::anyhow!("rust-analyzer not found at: {}. Please install it with: rustup component add rust-analyzer", rust_analyzer_path));
+        }
+        
+        match tokio::process::Command::new(&rust_analyzer_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()?;
-
-        self.process = Some(child);
-        self.initialize().await?;
-        Ok(())
+            .spawn() {
+            Ok(mut child) => {
+                info!("rust-analyzer process spawned successfully (PID: {:?})", child.id());
+                
+                // Spawn a task to monitor stderr
+                if let Some(stderr) = child.stderr.take() {
+                    tokio::spawn(async move {
+                        let mut reader = BufReader::new(stderr);
+                        let mut line = String::new();
+                        while let Ok(n) = reader.read_line(&mut line).await {
+                            if n == 0 { break; }
+                            warn!("rust-analyzer stderr: {}", line.trim());
+                            line.clear();
+                        }
+                    });
+                }
+                
+                self.process = Some(child);
+                
+                // Initialize with timeout
+                match timeout(Duration::from_secs(30), self.initialize()).await {
+                    Ok(Ok(())) => {
+                        info!("rust-analyzer initialization completed successfully");
+                        Ok(())
+                    }
+                    Ok(Err(e)) => {
+                        error!("rust-analyzer initialization failed: {}", e);
+                        Err(e)
+                    }
+                    Err(_) => {
+                        error!("rust-analyzer initialization timed out after 30 seconds");
+                        if let Some(mut child) = self.process.take() {
+                            let _ = child.kill().await;
+                        }
+                        Err(anyhow::anyhow!("rust-analyzer initialization timed out"))
+                    }
+                }
+            }
+            Err(e) => {
+                error!("Failed to spawn rust-analyzer process: {}", e);
+                Err(e.into())
+            }
+        }
     }
 
+    #[instrument(skip(self))]
     async fn initialize(&mut self) -> Result<()> {
+        info!("Initializing rust-analyzer LSP connection");
         // Get current working directory
         let current_dir = std::env::current_dir()?;
         let root_uri = format!("file://{}", current_dir.display());
+        debug!("Root URI: {}", root_uri);
 
         // Send initialize request
         let init_params = json!({
-            "processId": null,
+            "processId": std::process::id() as i64,
             "clientInfo": {
                 "name": "rust-mcp-server",
                 "version": "0.1.0"
@@ -69,6 +131,9 @@ impl RustAnalyzerClient {
                     "references": {
                         "dynamicRegistration": false
                     },
+                    "hover": {
+                        "dynamicRegistration": false
+                    },
                     "publishDiagnostics": {
                         "relatedInformation": true
                     }
@@ -78,21 +143,29 @@ impl RustAnalyzerClient {
                         "dynamicRegistration": false
                     }
                 }
-            }
+            },
+            "initializationOptions": {}
         });
+        
+        debug!("Sending initialize request with params: {:?}", init_params);
 
         let _response = self
             .send_request_internal("initialize", init_params)
             .await?;
+        debug!("Initialize request sent successfully");
 
         // Send initialized notification
         self.send_notification("initialized", json!({})).await?;
+        debug!("Initialized notification sent");
 
         self.initialized = true;
+        info!("rust-analyzer initialization complete");
         Ok(())
     }
 
+    #[instrument(skip(self, params), fields(method = %method))]
     async fn send_notification(&mut self, method: &str, params: Value) -> Result<()> {
+        debug!("Sending notification: {}", method);
         let notification = json!({
             "jsonrpc": "2.0",
             "method": method,
@@ -102,8 +175,10 @@ impl RustAnalyzerClient {
         self.send_message(&notification).await
     }
 
+    #[instrument(skip(self, params), fields(method = %method, id = %self.request_id))]
     async fn send_request_internal(&mut self, method: &str, params: Value) -> Result<Value> {
         self.request_id += 1;
+        debug!("Sending request: {} (id: {})", method, self.request_id);
         let request = json!({
             "jsonrpc": "2.0",
             "id": self.request_id,
@@ -112,24 +187,44 @@ impl RustAnalyzerClient {
         });
 
         self.send_message(&request).await?;
-        self.read_response(self.request_id).await
+        
+        // Add timeout for reading response
+        match timeout(Duration::from_secs(10), self.read_response(self.request_id)).await {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(e)) => {
+                error!("Error reading response for {}: {}", method, e);
+                Err(e)
+            }
+            Err(_) => {
+                error!("Timeout waiting for response to {} (id: {})", method, self.request_id);
+                Err(anyhow::anyhow!("LSP request timeout for {}", method))
+            }
+        }
     }
 
     async fn send_message(&mut self, message: &Value) -> Result<()> {
         let content = message.to_string();
         let header = format!("Content-Length: {}\r\n\r\n", content.len());
+        debug!("Sending LSP message, size: {} bytes", content.len());
 
         if let Some(child) = &mut self.process {
             if let Some(stdin) = child.stdin.as_mut() {
                 stdin.write_all(header.as_bytes()).await?;
                 stdin.write_all(content.as_bytes()).await?;
                 stdin.flush().await?;
+            } else {
+                error!("No stdin available for rust-analyzer process");
+                return Err(anyhow::anyhow!("No stdin available"));
             }
+        } else {
+            error!("rust-analyzer process not running");
+            return Err(anyhow::anyhow!("Process not running"));
         }
 
         Ok(())
     }
 
+    #[instrument(skip(self))]
     async fn read_response(&mut self, expected_id: u64) -> Result<Value> {
         if let Some(child) = &mut self.process {
             if let Some(stdout) = child.stdout.as_mut() {
@@ -140,7 +235,19 @@ impl RustAnalyzerClient {
                     let mut content_length: Option<usize> = None;
                     loop {
                         let mut line = String::new();
-                        reader.read_line(&mut line).await?;
+                        match reader.read_line(&mut line).await {
+                            Ok(0) => {
+                                error!("EOF while reading headers - rust-analyzer may have crashed");
+                                return Err(anyhow::anyhow!("rust-analyzer process ended unexpectedly"));
+                            }
+                            Ok(_) => {
+                                debug!("Read header line: {:?}", line.trim());
+                            }
+                            Err(e) => {
+                                error!("Error reading header: {}", e);
+                                return Err(e.into());
+                            }
+                        }
 
                         if line == "\r\n" {
                             break;
@@ -149,29 +256,52 @@ impl RustAnalyzerClient {
                         if let Some(stripped) = line.strip_prefix("Content-Length:") {
                             let length_str = stripped.trim();
                             content_length = Some(length_str.parse()?);
+                            debug!("Content-Length: {}", content_length.unwrap());
                         }
                     }
 
                     if let Some(length) = content_length {
                         let mut content = vec![0u8; length];
-                        reader.read_exact(&mut content).await?;
+                        match reader.read_exact(&mut content).await {
+                            Ok(_) => {
+                                debug!("Read {} bytes of content", length);
+                            }
+                            Err(e) => {
+                                error!("Error reading content: {}", e);
+                                return Err(e.into());
+                            }
+                        }
 
                         let response: Value = serde_json::from_slice(&content)?;
+                        debug!("Parsed response: {:?}", response);
 
                         if let Some(id) = response.get("id") {
                             if id.as_u64() == Some(expected_id) {
+                                debug!("Received response for request {}", expected_id);
                                 return Ok(response);
+                            } else {
+                                debug!("Received response for different request: {} (expected {})", id, expected_id);
                             }
+                        } else if response.get("method").is_some() {
+                            // This is a notification from the server
+                            debug!("Received server notification: {}", response.get("method").unwrap());
                         }
+                    } else {
+                        warn!("No Content-Length header found");
                     }
                 }
+            } else {
+                error!("No stdout available from rust-analyzer process");
             }
+        } else {
+            error!("rust-analyzer process not running");
         }
 
         Err(anyhow::anyhow!("Failed to read response"))
     }
 
     // Tool implementation methods
+    #[instrument(skip(self))]
     pub async fn find_definition(
         &mut self,
         file_path: &str,
@@ -179,17 +309,21 @@ impl RustAnalyzerClient {
         character: u32,
     ) -> Result<String> {
         if !self.initialized {
+            error!("Attempted to find definition before initialization");
             return Err(anyhow::anyhow!("Client not initialized"));
         }
 
+        info!("Finding definition at {}:{}:{}", file_path, line, character);
         let params = create_text_document_position_params(file_path, line, character);
         let response = self
             .send_request_internal("textDocument/definition", params)
             .await?;
 
+        debug!("Definition found successfully");
         Ok(format!("Definition response: {response}"))
     }
 
+    #[instrument(skip(self))]
     pub async fn find_references(
         &mut self,
         file_path: &str,
@@ -197,9 +331,11 @@ impl RustAnalyzerClient {
         character: u32,
     ) -> Result<String> {
         if !self.initialized {
+            error!("Attempted to find references before initialization");
             return Err(anyhow::anyhow!("Client not initialized"));
         }
 
+        info!("Finding references at {}:{}:{}", file_path, line, character);
         let params = create_references_params(file_path, line, character);
         let response = self
             .send_request_internal("textDocument/references", params)

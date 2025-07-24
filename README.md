@@ -281,6 +281,29 @@ Or configure it in your MCP client configuration (see Configuration section abov
 - Check that your Rust project has a valid `Cargo.toml`
 - Ensure the workspace path is correct when calling tools
 
+### Debugging with Logging
+The server uses the `tracing` crate for structured logging. Control log levels using the `RUST_LOG` environment variable:
+
+```bash
+# Run with info level (default)
+cargo run
+
+# Run with debug level for detailed logs
+RUST_LOG=debug cargo run
+
+# Debug specific modules
+RUST_LOG=rustmcp::analyzer=debug cargo run
+
+# Debug everything from rustmcp
+RUST_LOG=rustmcp=debug cargo run
+```
+
+Logs include:
+- Server initialization and tool execution
+- rust-analyzer process management and stderr output
+- LSP message exchange with detailed headers and content
+- Timeout information for hanging operations
+
 ## Contributing
 
 1. Fork the repository

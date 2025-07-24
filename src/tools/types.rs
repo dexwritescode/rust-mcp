@@ -2,6 +2,7 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::sync::Arc;
+use tracing::{debug, instrument};
 
 use crate::analyzer::RustAnalyzerClient;
 
@@ -30,11 +31,13 @@ pub struct ToolResult {
     pub content: Vec<serde_json::Map<String, Value>>,
 }
 
+#[instrument(skip(args, analyzer), fields(tool_name = %name))]
 pub async fn execute_tool(
     name: &str,
     args: Value,
     analyzer: &mut RustAnalyzerClient,
 ) -> Result<ToolResult> {
+    debug!("Executing tool: {} with args: {:?}", name, args);
     match name {
         "find_definition" => crate::tools::analysis::find_definition_impl(args, analyzer).await,
         "find_references" => crate::tools::analysis::find_references_impl(args, analyzer).await,
