@@ -184,6 +184,33 @@ impl RustMcpServer {
         }
     }
 
+    #[tool(description = "Get rust-analyzer analysis status and indexing progress")]
+    async fn get_analysis_stats(
+        &self,
+        Parameters(GetAnalysisStatsParams {}): Parameters<GetAnalysisStatsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let args = serde_json::json!({});
+
+        let mut analyzer = self.analyzer.lock().await;
+        match execute_tool("get_analysis_stats", args, &mut analyzer).await {
+            Ok(result) => {
+                if let Some(content) = result.content.first() {
+                    if let Some(text) = content.get("text") {
+                        return Ok(CallToolResult::success(vec![Content::text(
+                            text.as_str().unwrap_or("No result"),
+                        )]));
+                    }
+                }
+                Ok(CallToolResult::success(vec![Content::text(
+                    "No analysis stats available",
+                )]))
+            }
+            Err(e) => Ok(CallToolResult::success(vec![Content::text(format!(
+                "Error: {e}"
+            ))])),
+        }
+    }
+
     #[tool(description = "Search for symbols in the workspace")]
     async fn workspace_symbols(
         &self,

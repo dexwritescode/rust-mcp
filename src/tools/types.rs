@@ -42,6 +42,7 @@ pub async fn execute_tool(
         "find_definition" => crate::tools::analysis::find_definition_impl(args, analyzer).await,
         "find_references" => crate::tools::analysis::find_references_impl(args, analyzer).await,
         "get_diagnostics" => crate::tools::analysis::get_diagnostics_impl(args, analyzer).await,
+        "get_analysis_stats" => crate::tools::analysis::get_analysis_stats_impl(args, analyzer).await,
         "workspace_symbols" => {
             crate::tools::navigation::workspace_symbols_impl(args, analyzer).await
         }
@@ -121,6 +122,15 @@ pub fn get_tools() -> Vec<ToolDefinition> {
                     "file_path": {"type": "string"}
                 },
                 "required": ["file_path"]
+            }),
+        ),
+        ToolDefinition::new(
+            "get_analysis_stats",
+            "Get rust-analyzer analysis status and indexing progress",
+            json!({
+                "type": "object",
+                "properties": {},
+                "required": []
             }),
         ),
         ToolDefinition::new(

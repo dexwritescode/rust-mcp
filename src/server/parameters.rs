@@ -144,3 +144,8 @@ pub struct MoveItemsParams {
     pub target_file: String,
     pub item_names: Vec<String>,
 }
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct GetAnalysisStatsParams {
+    // No parameters needed - reports overall workspace analysis status
+}

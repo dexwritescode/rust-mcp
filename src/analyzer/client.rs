@@ -5,7 +5,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Child;
 use tokio::time::timeout;
-use tracing::{debug, info, error, instrument, warn};
+use tracing::{debug, error, info, instrument, warn};
 
 use crate::analyzer::protocol::*;
 
@@ -51,36 +51,45 @@ impl RustAnalyzerClient {
     pub async fn start(&mut self) -> Result<()> {
         info!("Starting rust-analyzer process");
         let rust_analyzer_path = get_rust_analyzer_path();
-        
+
         // Check if rust-analyzer exists
         if !std::path::Path::new(&rust_analyzer_path).exists() {
             error!("rust-analyzer not found at: {}", rust_analyzer_path);
-            return Err(anyhow::anyhow!("rust-analyzer not found at: {}. Please install it with: rustup component add rust-analyzer", rust_analyzer_path));
+            return Err(anyhow::anyhow!(
+                "rust-analyzer not found at: {}. Please install it with: rustup component add rust-analyzer",
+                rust_analyzer_path
+            ));
         }
-        
+
         match tokio::process::Command::new(&rust_analyzer_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn() {
+            .spawn()
+        {
             Ok(mut child) => {
-                info!("rust-analyzer process spawned successfully (PID: {:?})", child.id());
-                
+                info!(
+                    "rust-analyzer process spawned successfully (PID: {:?})",
+                    child.id()
+                );
+
                 // Spawn a task to monitor stderr
                 if let Some(stderr) = child.stderr.take() {
                     tokio::spawn(async move {
                         let mut reader = BufReader::new(stderr);
                         let mut line = String::new();
                         while let Ok(n) = reader.read_line(&mut line).await {
-                            if n == 0 { break; }
+                            if n == 0 {
+                                break;
+                            }
                             warn!("rust-analyzer stderr: {}", line.trim());
                             line.clear();
                         }
                     });
                 }
-                
+
                 self.process = Some(child);
-                
+
                 // Initialize with timeout
                 match timeout(Duration::from_secs(30), self.initialize()).await {
                     Ok(Ok(())) => {
@@ -146,7 +155,7 @@ impl RustAnalyzerClient {
             },
             "initializationOptions": {}
         });
-        
+
         debug!("Sending initialize request with params: {:?}", init_params);
 
         let _response = self
@@ -187,7 +196,7 @@ impl RustAnalyzerClient {
         });
 
         self.send_message(&request).await?;
-        
+
         // Add timeout for reading response
         match timeout(Duration::from_secs(10), self.read_response(self.request_id)).await {
             Ok(Ok(response)) => Ok(response),
@@ -196,7 +205,10 @@ impl RustAnalyzerClient {
                 Err(e)
             }
             Err(_) => {
-                error!("Timeout waiting for response to {} (id: {})", method, self.request_id);
+                error!(
+                    "Timeout waiting for response to {} (id: {})",
+                    method, self.request_id
+                );
                 Err(anyhow::anyhow!("LSP request timeout for {}", method))
             }
         }
@@ -237,8 +249,12 @@ impl RustAnalyzerClient {
                         let mut line = String::new();
                         match reader.read_line(&mut line).await {
                             Ok(0) => {
-                                error!("EOF while reading headers - rust-analyzer may have crashed");
-                                return Err(anyhow::anyhow!("rust-analyzer process ended unexpectedly"));
+                                error!(
+                                    "EOF while reading headers - rust-analyzer may have crashed"
+                                );
+                                return Err(anyhow::anyhow!(
+                                    "rust-analyzer process ended unexpectedly"
+                                ));
                             }
                             Ok(_) => {
                                 debug!("Read header line: {:?}", line.trim());
@@ -280,11 +296,17 @@ impl RustAnalyzerClient {
                                 debug!("Received response for request {}", expected_id);
                                 return Ok(response);
                             } else {
-                                debug!("Received response for different request: {} (expected {})", id, expected_id);
+                                debug!(
+                                    "Received response for different request: {} (expected {})",
+                                    id, expected_id
+                                );
                             }
                         } else if response.get("method").is_some() {
                             // This is a notification from the server
-                            debug!("Received server notification: {}", response.get("method").unwrap());
+                            debug!(
+                                "Received server notification: {}",
+                                response.get("method").unwrap()
+                            );
                         }
                     } else {
                         warn!("No Content-Length header found");
@@ -352,6 +374,71 @@ impl RustAnalyzerClient {
         // For diagnostics, we typically receive them via notifications
         // This is a simplified implementation
         Ok(format!("Diagnostics for file: {file_path}"))
+    }
+
+    #[instrument(skip(self))]
+    pub async fn get_analyzer_status(&mut self) -> Result<String> {
+        if !self.initialized {
+            error!("Attempted to get analyzer status before initialization");
+            return Err(anyhow::anyhow!("Client not initialized"));
+        }
+
+        info!("Getting rust-analyzer status");
+
+        // Use rust-analyzer's custom $/analyzerStatus method
+        match self
+            .send_request_internal("rust-analyzer/analyzerStatus", json!({}))
+            .await
+        {
+            Ok(response) => {
+                if let Some(result) = response.get("result") {
+                    let status = if let Some(text) = result.as_str() {
+                        text.to_string()
+                    } else {
+                        serde_json::to_string_pretty(result)
+                            .unwrap_or_else(|_| "Unknown status".to_string())
+                    };
+                    debug!("Analyzer status retrieved successfully");
+                    Ok(format!("rust-analyzer status:\n{status}"))
+                } else if let Some(error) = response.get("error") {
+                    error!("Error getting analyzer status: {:?}", error);
+                    Ok(format!(
+                        "Error getting analyzer status: {}",
+                        serde_json::to_string_pretty(error)?
+                    ))
+                } else {
+                    Ok("No status information available".to_string())
+                }
+            }
+            Err(e) => {
+                error!("Failed to get analyzer status: {}", e);
+                // Try alternative method - workspace/executeCommand with analyzer.status
+                match self
+                    .send_request_internal(
+                        "workspace/executeCommand",
+                        json!({
+                            "command": "rust-analyzer.analyzerStatus"
+                        }),
+                    )
+                    .await
+                {
+                    Ok(response) => {
+                        if let Some(result) = response.get("result") {
+                            Ok(format!(
+                                "rust-analyzer status:\n{}",
+                                serde_json::to_string_pretty(result)?
+                            ))
+                        } else {
+                            Ok("No status information available from command".to_string())
+                        }
+                    }
+                    Err(_) => {
+                        // Return a basic status indicating the server is at least running
+                        Ok("rust-analyzer is running but detailed status unavailable.\nThe server is initialized and ready to handle requests.".to_string())
+                    }
+                }
+            }
+        }
     }
 
     pub async fn workspace_symbols(&mut self, query: &str) -> Result<String> {
