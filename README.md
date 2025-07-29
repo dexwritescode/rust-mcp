@@ -7,8 +7,25 @@ A comprehensive Model Context Protocol (MCP) server that provides rust-analyzer 
 ## Quick Start
 
 1. **Build**: `cargo build --release`
-2. **Configure** your MCP client to use `target/release/rustmcp`
-3. **Use** through AI assistants with natural language prompts like "Generate a User struct with Debug and Clone derives"
+2. **Run**: `./target/release/rustmcp` (starts TCP server on port 3333 by default)
+3. **Configure** your MCP client to connect to `tcp://localhost:3333`
+4. **Use** through AI assistants with natural language prompts like "Generate a User struct with Debug and Clone derives"
+
+### Transport Options
+
+The server now supports two transport modes:
+
+- **TCP (default)**: Resilient to errors, supports multiple clients
+  ```bash
+  ./target/release/rustmcp                    # TCP on localhost:3333
+  ./target/release/rustmcp -p 8080           # TCP on localhost:8080
+  ./target/release/rustmcp -b 0.0.0.0 -p 8080  # TCP on all interfaces
+  ```
+
+- **Stdio (legacy)**: For backward compatibility
+  ```bash
+  ./target/release/rustmcp --transport stdio
+  ```
 
 ## Features - Complete Tool Suite (19 Tools)
 
@@ -91,12 +108,13 @@ Add the following to your Claude Desktop MCP configuration file:
 **macOS**: `~/Library/Application Support/Claude/claude_desktop_config.json`
 **Windows**: `%APPDATA%\Claude\claude_desktop_config.json`
 
+#### Option 1: TCP Transport (Recommended - Resilient to errors)
 ```json
 {
   "mcpServers": {
     "rust-analyzer": {
       "command": "/path/to/rust-mcp/target/release/rustmcp",
-      "args": [],
+      "args": ["--transport", "tcp", "--port", "3333"],
       "env": {
         "RUST_ANALYZER_PATH": "/custom/path/to/rust-analyzer"
       }
@@ -105,8 +123,7 @@ Add the following to your Claude Desktop MCP configuration file:
 }
 ```
 
-If rust-analyzer is in the default location (`~/.cargo/bin/rust-analyzer`), you can omit the `env` section:
-
+Note: Since TCP is the default transport, you can omit the transport argument:
 ```json
 {
   "mcpServers": {
@@ -118,17 +135,30 @@ If rust-analyzer is in the default location (`~/.cargo/bin/rust-analyzer`), you 
 }
 ```
 
+#### Option 2: Stdio Transport (Legacy)
+```json
+{
+  "mcpServers": {
+    "rust-analyzer": {
+      "command": "/path/to/rust-mcp/target/release/rustmcp",
+      "args": ["--transport", "stdio"]
+    }
+  }
+}
+```
+
 ### Roo Configuration
 
 Add to your Roo configuration file (typically `~/.roo/config.json`):
 
+#### TCP Transport (Recommended)
 ```json
 {
   "mcp_servers": [
     {
       "name": "rust-analyzer",
       "command": "/path/to/rust-mcp/target/release/rustmcp",
-      "args": [],
+      "args": ["--port", "3333"],
       "env": {
         "RUST_ANALYZER_PATH": "/custom/path/to/rust-analyzer"
       }
@@ -137,15 +167,14 @@ Add to your Roo configuration file (typically `~/.roo/config.json`):
 }
 ```
 
-For default rust-analyzer location, you can use an empty env object:
-
+#### Stdio Transport (Legacy)
 ```json
 {
   "mcp_servers": [
     {
       "name": "rust-analyzer",
       "command": "/path/to/rust-mcp/target/release/rustmcp",
-      "args": [],
+      "args": ["--transport", "stdio"],
       "env": {}
     }
   ]
@@ -154,12 +183,17 @@ For default rust-analyzer location, you can use an empty env object:
 
 ### Other MCP Clients
 
-For any MCP-compatible client, configure it to run:
-```bash
-/path/to/rust-mcp/target/release/rustmcp
-```
+For any MCP-compatible client:
 
-The server uses stdio transport and will be ready to accept MCP protocol messages.
+#### TCP Transport (Recommended)
+1. Start the server: `/path/to/rust-mcp/target/release/rustmcp`
+2. Configure your client to connect to `tcp://localhost:3333`
+
+#### Stdio Transport
+Configure your client to run:
+```bash
+/path/to/rust-mcp/target/release/rustmcp --transport stdio
+```
 
 ## Usage Examples
 
@@ -280,6 +314,67 @@ Or configure it in your MCP client configuration (see Configuration section abov
 - Verify rust-analyzer works independently: `rust-analyzer --version`
 - Check that your Rust project has a valid `Cargo.toml`
 - Ensure the workspace path is correct when calling tools
+
+### Debugging with Logging
+The server uses the `tracing` crate for structured logging. Control log levels using the `RUST_LOG` environment variable:
+
+```bash
+# Run with info level (default)
+cargo run
+
+# Run with debug level for detailed logs
+RUST_LOG=debug cargo run
+
+# Debug specific modules
+RUST_LOG=rustmcp::analyzer=debug cargo run
+
+# Debug everything from rustmcp
+RUST_LOG=rustmcp=debug cargo run
+```
+
+Logs include:
+- Server initialization and tool execution
+- rust-analyzer process management and stderr output
+- LSP message exchange with detailed headers and content
+- Timeout information for hanging operations
+
+## Error Handling
+
+The server includes comprehensive error handling:
+- Timeouts for rust-analyzer initialization (30 seconds)
+- Timeouts for LSP requests (10 seconds)  
+- Graceful handling when rust-analyzer is not available
+- Detailed error messages for debugging
+
+### Malformed Message Handling
+
+The server follows the MCP protocol specification for error handling:
+
+1. **During Initialization**: If a client sends malformed JSON or doesn't follow the proper initialization sequence, the server will log the error and shut down. This is intentional - MCP requires proper initialization before any other communication.
+
+2. **Protocol Compliance**: The server expects clients to follow the MCP protocol:
+   - Send an `initialize` request first
+   - Wait for the response
+   - Send an `initialized` notification
+   - Only then send tool calls or other requests
+
+3. **TCP Transport (Default)**: The server now uses TCP transport by default, which provides excellent error resilience:
+   - The server continues running even after malformed messages
+   - Each connection is isolated - one bad client doesn't affect others
+   - New connections can be established after errors
+   - Perfect for production environments where resilience is important
+
+4. **Stdio Transport Limitation**: When using stdio transport (`--transport stdio`), the server has limitations:
+   - The rmcp library treats JSON parse errors as connection termination
+   - With stdio transport, once the connection is broken, it cannot be re-established
+   - The client must restart the server process to reconnect
+   - This mode is maintained for backward compatibility only
+
+Example of proper initialization:
+```json
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"0.1.0","capabilities":{},"clientInfo":{"name":"my-client","version":"1.0.0"}}}
+{"jsonrpc":"2.0","method":"initialized"}
+```
 
 ## Contributing
 

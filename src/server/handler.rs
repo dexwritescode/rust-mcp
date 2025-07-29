@@ -8,6 +8,7 @@ use rmcp::{
 use serde_json::Value;
 use std::sync::Arc;
 use tokio::sync::Mutex;
+use tracing::{debug, info, error, instrument};
 
 use crate::analyzer::RustAnalyzerClient;
 use crate::server::parameters::*;
@@ -28,27 +29,55 @@ impl Default for RustMcpServer {
 #[tool_router]
 impl RustMcpServer {
     pub fn new() -> Self {
+        debug!("Creating new RustMcpServer instance");
         Self {
             analyzer: Arc::new(Mutex::new(RustAnalyzerClient::new())),
             tool_router: Self::tool_router(),
         }
     }
 
+    #[instrument(skip(self))]
     pub async fn start(&mut self) -> Result<()> {
+        info!("Starting RustMcpServer");
         let mut analyzer = self.analyzer.lock().await;
-        analyzer.start().await
+        match analyzer.start().await {
+            Ok(()) => {
+                info!("RustMcpServer started successfully");
+                Ok(())
+            }
+            Err(e) => {
+                error!("Failed to start RustMcpServer: {}", e);
+                Err(e)
+            }
+        }
     }
 
     pub fn list_tools(&self) -> Vec<crate::tools::ToolDefinition> {
-        get_tools()
+        debug!("Listing available tools");
+        let tools = get_tools();
+        debug!("Found {} tools", tools.len());
+        tools
     }
 
+    #[instrument(skip(self, args), fields(tool_name = %name))]
     pub async fn call_tool(&mut self, name: &str, args: Value) -> Result<crate::tools::ToolResult> {
+        info!("Calling tool: {}", name);
+        debug!("Tool arguments: {:?}", args);
         let mut analyzer = self.analyzer.lock().await;
-        execute_tool(name, args, &mut analyzer).await
+        match execute_tool(name, args, &mut analyzer).await {
+            Ok(result) => {
+                debug!("Tool {} executed successfully", name);
+                Ok(result)
+            }
+            Err(e) => {
+                error!("Tool {} failed: {}", name, e);
+                Err(e)
+            }
+        }
     }
 
     #[tool(description = "Find the definition of a symbol at a given position")]
+    #[instrument(skip(self), fields(file = %file_path, line = %line, char = %character))]
     async fn find_definition(
         &self,
         Parameters(FindDefinitionParams {
@@ -57,6 +86,7 @@ impl RustMcpServer {
             character,
         }): Parameters<FindDefinitionParams>,
     ) -> Result<CallToolResult, McpError> {
+        debug!("Finding definition at {}:{}:{}", file_path, line, character);
         let args = serde_json::json!({
             "file_path": file_path,
             "line": line,
@@ -68,22 +98,28 @@ impl RustMcpServer {
             Ok(result) => {
                 if let Some(content) = result.content.first() {
                     if let Some(text) = content.get("text") {
+                        debug!("Definition found");
                         return Ok(CallToolResult::success(vec![Content::text(
                             text.as_str().unwrap_or("No result"),
                         )]));
                     }
                 }
+                debug!("No definition found at position");
                 Ok(CallToolResult::success(vec![Content::text(
                     "No definition found",
                 )]))
             }
-            Err(e) => Ok(CallToolResult::success(vec![Content::text(format!(
-                "Error: {e}"
-            ))])),
+            Err(e) => {
+                error!("Error finding definition: {}", e);
+                Ok(CallToolResult::success(vec![Content::text(format!(
+                    "Error: {e}"
+                ))]))
+            },
         }
     }
 
     #[tool(description = "Find all references to a symbol at a given position")]
+    #[instrument(skip(self), fields(file = %file_path, line = %line, char = %character))]
     async fn find_references(
         &self,
         Parameters(FindReferencesParams {
@@ -92,6 +128,7 @@ impl RustMcpServer {
             character,
         }): Parameters<FindReferencesParams>,
     ) -> Result<CallToolResult, McpError> {
+        debug!("Finding references at {}:{}:{}", file_path, line, character);
         let args = serde_json::json!({
             "file_path": file_path,
             "line": line,
@@ -139,6 +176,33 @@ impl RustMcpServer {
                 }
                 Ok(CallToolResult::success(vec![Content::text(
                     "No diagnostics found",
+                )]))
+            }
+            Err(e) => Ok(CallToolResult::success(vec![Content::text(format!(
+                "Error: {e}"
+            ))])),
+        }
+    }
+
+    #[tool(description = "Get rust-analyzer analysis status and indexing progress")]
+    async fn get_analysis_stats(
+        &self,
+        Parameters(GetAnalysisStatsParams {}): Parameters<GetAnalysisStatsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let args = serde_json::json!({});
+
+        let mut analyzer = self.analyzer.lock().await;
+        match execute_tool("get_analysis_stats", args, &mut analyzer).await {
+            Ok(result) => {
+                if let Some(content) = result.content.first() {
+                    if let Some(text) = content.get("text") {
+                        return Ok(CallToolResult::success(vec![Content::text(
+                            text.as_str().unwrap_or("No result"),
+                        )]));
+                    }
+                }
+                Ok(CallToolResult::success(vec![Content::text(
+                    "No analysis stats available",
                 )]))
             }
             Err(e) => Ok(CallToolResult::success(vec![Content::text(format!(
