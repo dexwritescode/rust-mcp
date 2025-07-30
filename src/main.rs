@@ -2,6 +2,7 @@ use anyhow::Result;
 use clap::Parser;
 use rmcp::{ServiceExt, transport::stdio};
 use rustmcp::server::RustMcpServer;
+use rustmcp::transport::{HttpServer, HttpServerConfig, HttpMcpServer};
 use tokio::net::TcpListener;
 use tracing::{info, debug, error};
 use tracing_subscriber::{EnvFilter, fmt};
@@ -10,7 +11,7 @@ use tracing_subscriber::{EnvFilter, fmt};
 #[command(author, version, about = "Rust MCP Server with rust-analyzer integration")]
 struct Args {
     /// Transport type to use
-    #[arg(short, long, default_value = "tcp", help = "Transport type: tcp or stdio")]
+    #[arg(short, long, default_value = "tcp", help = "Transport type: tcp, http, http-mcp, or stdio")]
     transport: String,
     
     /// TCP port to listen on (only used for TCP transport)
@@ -20,6 +21,10 @@ struct Args {
     /// Bind address for TCP transport
     #[arg(short, long, default_value = "127.0.0.1", help = "Bind address for TCP transport")]
     bind: String,
+    
+    /// Workspace directory to analyze (defaults to current directory)
+    #[arg(short, long, help = "Workspace directory to analyze")]
+    workspace: Option<String>,
 }
 
 #[tokio::main]
@@ -42,16 +47,38 @@ async fn main() -> Result<()> {
     info!("Starting Rust MCP Server");
     
     match args.transport.as_str() {
-        "tcp" => run_tcp_server(&args.bind, args.port).await,
-        "stdio" => run_stdio_server().await,
+        "tcp" => run_tcp_server(&args.bind, args.port, args.workspace).await,
+        "http" => run_http_server(&args.bind, args.port).await,
+        "http-mcp" => run_http_mcp_server(&args.bind, args.port, args.workspace).await,
+        "stdio" => run_stdio_server(args.workspace).await,
         _ => {
-            error!("Unknown transport type: {}. Use 'tcp' or 'stdio'", args.transport);
+            error!("Unknown transport type: {}. Use 'tcp', 'http', 'http-mcp', or 'stdio'", args.transport);
             std::process::exit(1);
         }
     }
 }
 
-async fn run_tcp_server(bind_addr: &str, port: u16) -> Result<()> {
+async fn run_http_server(bind_addr: &str, port: u16) -> Result<()> {
+    let config = HttpServerConfig {
+        bind_addr: bind_addr.to_string(),
+        port,
+        ..Default::default()
+    };
+    
+    let server = HttpServer::new(config);
+    server.run().await
+}
+
+async fn run_http_mcp_server(bind_addr: &str, port: u16, workspace: Option<String>) -> Result<()> {
+    info!("Starting MCP-over-HTTP server for Claude Code compatibility");
+    if let Some(ws) = &workspace {
+        info!("Using workspace: {}", ws);
+    }
+    let server = HttpMcpServer::new(bind_addr.to_string(), port, workspace);
+    server.run().await
+}
+
+async fn run_tcp_server(bind_addr: &str, port: u16, workspace: Option<String>) -> Result<()> {
     let addr = format!("{}:{}", bind_addr, port);
     let listener = TcpListener::bind(&addr).await?;
     info!("Rust MCP Server listening on tcp://{}", addr);
@@ -65,8 +92,9 @@ async fn run_tcp_server(bind_addr: &str, port: u16) -> Result<()> {
                 info!("New connection from {}", addr);
                 
                 // Spawn a task to handle this connection
+                let ws = workspace.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = handle_tcp_connection(stream).await {
+                    if let Err(e) = handle_tcp_connection(stream, ws).await {
                         error!("Connection error: {}", e);
                     }
                     info!("Connection from {} closed", addr);
@@ -80,10 +108,16 @@ async fn run_tcp_server(bind_addr: &str, port: u16) -> Result<()> {
     }
 }
 
-async fn handle_tcp_connection(stream: tokio::net::TcpStream) -> Result<()> {
+async fn handle_tcp_connection(stream: tokio::net::TcpStream, workspace: Option<String>) -> Result<()> {
     // Initialize a new rust-analyzer integration for this connection
     debug!("Initializing rust-analyzer integration for new connection");
-    let mut rust_server = RustMcpServer::new();
+    let mut rust_server = match workspace {
+        Some(ref path) => {
+            let workspace_path = std::path::PathBuf::from(path);
+            RustMcpServer::with_workspace(workspace_path)
+        }
+        None => RustMcpServer::new()
+    };
     
     // Try to start rust-analyzer
     match rust_server.start().await {
@@ -121,13 +155,20 @@ async fn handle_tcp_connection(stream: tokio::net::TcpStream) -> Result<()> {
     Ok(())
 }
 
-async fn run_stdio_server() -> Result<()> {
+async fn run_stdio_server(workspace: Option<String>) -> Result<()> {
     info!("Running in stdio mode (legacy)");
     info!("Warning: Server will exit on malformed messages in this mode");
     
     // Initialize the rust-analyzer integration
     debug!("Initializing rust-analyzer integration");
-    let mut rust_server = RustMcpServer::new();
+    let mut rust_server = match workspace {
+        Some(ref path) => {
+            let workspace_path = std::path::PathBuf::from(path);
+            info!("Using workspace: {:?}", workspace_path);
+            RustMcpServer::with_workspace(workspace_path)
+        }
+        None => RustMcpServer::new()
+    };
     
     // Try to start rust-analyzer, but don't fail if it's not available
     match rust_server.start().await {

@@ -35,6 +35,14 @@ impl RustMcpServer {
             tool_router: Self::tool_router(),
         }
     }
+    
+    pub fn with_workspace(workspace_path: std::path::PathBuf) -> Self {
+        debug!("Creating new RustMcpServer instance with workspace: {:?}", workspace_path);
+        Self {
+            analyzer: Arc::new(Mutex::new(RustAnalyzerClient::with_workspace(workspace_path))),
+            tool_router: Self::tool_router(),
+        }
+    }
 
     #[instrument(skip(self))]
     pub async fn start(&mut self) -> Result<()> {
@@ -74,6 +82,34 @@ impl RustMcpServer {
                 Err(e)
             }
         }
+    }
+
+    // HTTP transport support methods
+    pub async fn list_tools_http(&self) -> Result<Vec<crate::tools::ToolDefinition>> {
+        Ok(self.list_tools())
+    }
+
+    pub async fn call_tool_http(&self, name: &str, args: Value) -> Result<Value> {
+        let mut analyzer = self.analyzer.lock().await;
+        match execute_tool(name, args, &mut analyzer).await {
+            Ok(result) => {
+                // Convert ToolResult to Value for HTTP response
+                let response = serde_json::json!({
+                    "content": result.content,
+                });
+                Ok(response)
+            }
+            Err(e) => {
+                error!("Tool {} failed: {}", name, e);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn is_rust_analyzer_running(&self) -> bool {
+        // This is a synchronous check, we'll need to add a method to RustAnalyzerClient
+        // For now, return true if we have an analyzer instance
+        true
     }
 
     #[tool(description = "Find the definition of a symbol at a given position")]

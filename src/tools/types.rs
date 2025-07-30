@@ -1,4 +1,5 @@
 use anyhow::Result;
+use serde::{Serialize, Deserialize};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -6,6 +7,7 @@ use tracing::{debug, instrument};
 
 use crate::analyzer::RustAnalyzerClient;
 
+#[derive(Serialize, Deserialize)]
 pub struct ToolDefinition {
     pub name: Cow<'static, str>,
     pub description: Cow<'static, str>,

@@ -13,7 +13,7 @@ A comprehensive Model Context Protocol (MCP) server that provides rust-analyzer 
 
 ### Transport Options
 
-The server now supports two transport modes:
+The server supports three transport modes:
 
 - **TCP (default)**: Resilient to errors, supports multiple clients
   ```bash
@@ -21,6 +21,14 @@ The server now supports two transport modes:
   ./target/release/rustmcp -p 8080           # TCP on localhost:8080
   ./target/release/rustmcp -b 0.0.0.0 -p 8080  # TCP on all interfaces
   ```
+
+- **HTTP**: RESTful API with maximum resilience and monitoring
+  ```bash
+  ./target/release/rustmcp --transport http              # HTTP on localhost:8080
+  ./target/release/rustmcp --transport http -p 9000      # HTTP on localhost:9000
+  ./target/release/rustmcp --transport http -b 0.0.0.0   # HTTP on all interfaces
+  ```
+  See [HTTP_TRANSPORT.md](HTTP_TRANSPORT.md) for detailed HTTP API documentation.
 
 - **Stdio (legacy)**: For backward compatibility
   ```bash

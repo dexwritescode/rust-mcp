@@ -1,5 +1,6 @@
 use anyhow::Result;
 use serde_json::{Value, json};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -29,6 +30,7 @@ pub struct RustAnalyzerClient {
     process: Option<Child>,
     request_id: u64,
     initialized: bool,
+    workspace_path: Option<PathBuf>,
 }
 
 impl Default for RustAnalyzerClient {
@@ -44,6 +46,17 @@ impl RustAnalyzerClient {
             process: None,
             request_id: 0,
             initialized: false,
+            workspace_path: None,
+        }
+    }
+    
+    pub fn with_workspace(workspace_path: PathBuf) -> Self {
+        debug!("Creating new RustAnalyzerClient with workspace: {:?}", workspace_path);
+        Self {
+            process: None,
+            request_id: 0,
+            initialized: false,
+            workspace_path: Some(workspace_path),
         }
     }
 
@@ -119,9 +132,12 @@ impl RustAnalyzerClient {
     #[instrument(skip(self))]
     async fn initialize(&mut self) -> Result<()> {
         info!("Initializing rust-analyzer LSP connection");
-        // Get current working directory
-        let current_dir = std::env::current_dir()?;
-        let root_uri = format!("file://{}", current_dir.display());
+        // Use provided workspace path or current directory
+        let workspace_dir = match &self.workspace_path {
+            Some(path) => path.clone(),
+            None => std::env::current_dir()?,
+        };
+        let root_uri = format!("file://{}", workspace_dir.display());
         debug!("Root URI: {}", root_uri);
 
         // Send initialize request
