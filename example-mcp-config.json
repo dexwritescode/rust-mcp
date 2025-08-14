@@ -2,7 +2,7 @@
   "mcpServers": {
     "rust-analyzer": {
       "type": "http",
-      "url": "http://localhost:3001",
+      "url": "http://localhost:8080",
       "headers": {
         "X-Workspace-Path": "${PWD}",
         "X-Rust-Analyzer-Path": "${RUST_ANALYZER:-rust-analyzer}"
@@ -10,6 +10,3 @@
     }
   }
 }
-
-// For Nix users: Add this to your .envrc file:
-// export RUST_ANALYZER=$(which rust-analyzer)

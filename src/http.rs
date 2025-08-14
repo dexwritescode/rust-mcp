@@ -1,29 +1,26 @@
-use anyhow::{Result, Context};
+use anyhow::{Context, Result};
 use axum::{
+    Json, Router,
     body::Bytes,
     extract::ConnectInfo,
-    http::{StatusCode, HeaderMap},
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
     routing::post,
-    Router,
-    Json,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tower_http::{
-    cors::CorsLayer,
-    trace::TraceLayer,
-};
-use tracing::{debug, info, warn, error};
+use tower_http::{cors::CorsLayer, trace::TraceLayer};
+use tracing::{debug, error, info, warn};
 
-use crate::server::MultiWorkspaceServer;
+use crate::server::Server;
 use crate::workspace::ConnectionId;
 use rmcp::ServerHandler;
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
+    #[allow(dead_code)]
     jsonrpc: String,
     method: String,
     params: Option<Value>,
@@ -51,16 +48,16 @@ struct JsonRpcError {
 
 #[derive(Clone)]
 struct ServerState {
-    server: Arc<MultiWorkspaceServer>,
+    server: Arc<Server>,
 }
 
 /// Multi-workspace HTTP MCP Server
-pub struct HttpMcpMultiServer {
+pub struct HttpServer {
     bind_addr: String,
     port: u16,
 }
 
-impl HttpMcpMultiServer {
+impl HttpServer {
     pub fn new(bind_addr: String, port: u16) -> Self {
         Self { bind_addr, port }
     }
@@ -70,12 +67,15 @@ impl HttpMcpMultiServer {
             .parse()
             .context("Invalid bind address")?;
 
-        info!("Multi-workspace HTTP MCP Server listening on http://{}", addr);
+        info!(
+            "Multi-workspace HTTP MCP Server listening on http://{}",
+            addr
+        );
         info!("Stateless server: workspace determined by X-Workspace-Path header on each request");
         info!("Custom rust-analyzer supported via X-Rust-Analyzer-Path header");
 
         let state = ServerState {
-            server: Arc::new(MultiWorkspaceServer::new()),
+            server: Arc::new(Server::new()),
         };
 
         let app = Router::new()
@@ -101,15 +101,19 @@ async fn handle_mcp_request(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<impl IntoResponse, StatusCode> {
-    debug!("Received HTTP request from {}, body size: {}", addr, body.len());
-    
+    debug!(
+        "Received HTTP request from {}, body size: {}",
+        addr,
+        body.len()
+    );
+
     // Log headers for debugging
     for (name, value) in headers.iter() {
         if let Ok(v) = value.to_str() {
             debug!("Header {}: {}", name, v);
         }
     }
-    
+
     // For HTTP, we need a stable connection ID across requests
     // Use a session header if available, otherwise use the client address
     let connection_id = if let Some(session) = headers.get("x-session-id") {
@@ -119,17 +123,19 @@ async fn handle_mcp_request(
         // This means all requests from the same client will share the same connection
         ConnectionId(addr.to_string())
     };
-    
+
     // Check for workspace path in headers (for HTTP transport)
-    let workspace_from_header = headers.get("x-workspace-path")
+    let workspace_from_header = headers
+        .get("x-workspace-path")
         .and_then(|v| v.to_str().ok())
-        .map(|s| std::path::PathBuf::from(s));
-    
+        .map(std::path::PathBuf::from);
+
     // Check for custom rust-analyzer path in headers
-    let rust_analyzer_from_header = headers.get("x-rust-analyzer-path")
+    let rust_analyzer_from_header = headers
+        .get("x-rust-analyzer-path")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
-    
+
     // Parse JSON-RPC request
     let request: JsonRpcRequest = match serde_json::from_slice(&body) {
         Ok(req) => req,
@@ -147,15 +153,20 @@ async fn handle_mcp_request(
             }));
         }
     };
-    
+
     debug!("JSON-RPC method: {}, id: {}", request.method, request.id);
     if let Some(params) = &request.params {
-        debug!("Request params: {}", serde_json::to_string_pretty(params).unwrap_or_default());
+        debug!(
+            "Request params: {}",
+            serde_json::to_string_pretty(params).unwrap_or_default()
+        );
     }
-    
+
     // Handle the request based on method
     let response = match request.method.as_str() {
-        "initialize" => handle_initialize(state, connection_id, workspace_from_header, request).await,
+        "initialize" => {
+            handle_initialize(state, connection_id, workspace_from_header, request).await
+        }
         "initialized" => handle_initialized(state, connection_id, request).await,
         "notifications/initialized" => handle_initialized(state, connection_id, request).await,
         "notifications/cancelled" => {
@@ -168,7 +179,15 @@ async fn handle_mcp_request(
             }
         }
         "tools/list" => handle_tools_list(state, connection_id, request).await,
-        "tools/call" => handle_tools_call_stateless(state, workspace_from_header, rust_analyzer_from_header, request).await,
+        "tools/call" => {
+            handle_tools_call_stateless(
+                state,
+                workspace_from_header,
+                rust_analyzer_from_header,
+                request,
+            )
+            .await
+        }
         _ => {
             warn!("Unknown method: {}", request.method);
             JsonRpcResponse {
@@ -183,7 +202,7 @@ async fn handle_mcp_request(
             }
         }
     };
-    
+
     Ok(Json(response))
 }
 
@@ -194,18 +213,18 @@ async fn handle_initialize(
     request: JsonRpcRequest,
 ) -> JsonRpcResponse {
     info!("Handling initialize request (stateless)");
-    
+
     // For stateless operation, we just acknowledge the initialization
     // The actual workspace will be determined from headers on each request
-    
+
     if let Some(ref workspace) = workspace_from_header {
         info!("Client indicates workspace: {:?}", workspace);
     } else {
         info!("No workspace indicated in initialization");
     }
-    
+
     let server_info = state.server.get_info();
-    
+
     let result = json!({
         "protocolVersion": "2024-11-05",
         "capabilities": {
@@ -219,7 +238,7 @@ async fn handle_initialize(
             "version": server_info.server_info.version
         }
     });
-    
+
     JsonRpcResponse {
         jsonrpc: "2.0".to_string(),
         result: Some(result),
@@ -233,8 +252,11 @@ async fn handle_initialized(
     connection_id: ConnectionId,
     request: JsonRpcRequest,
 ) -> JsonRpcResponse {
-    info!("Handling initialized notification for connection {:?}", connection_id);
-    
+    info!(
+        "Handling initialized notification for connection {:?}",
+        connection_id
+    );
+
     JsonRpcResponse {
         jsonrpc: "2.0".to_string(),
         result: Some(Value::Null),
@@ -248,18 +270,24 @@ async fn handle_tools_list(
     connection_id: ConnectionId,
     request: JsonRpcRequest,
 ) -> JsonRpcResponse {
-    debug!("Handling tools/list request for connection {:?}", connection_id);
-    
+    debug!(
+        "Handling tools/list request for connection {:?}",
+        connection_id
+    );
+
     let tools = state.server.list_tools().await;
-    
-    let tools_json: Vec<Value> = tools.into_iter().map(|tool| {
-        json!({
-            "name": tool.name,
-            "description": tool.description,
-            "inputSchema": tool.input_schema.as_ref()
+
+    let tools_json: Vec<Value> = tools
+        .into_iter()
+        .map(|tool| {
+            json!({
+                "name": tool.name,
+                "description": tool.description,
+                "inputSchema": tool.input_schema.as_ref()
+            })
         })
-    }).collect();
-    
+        .collect();
+
     JsonRpcResponse {
         jsonrpc: "2.0".to_string(),
         result: Some(json!({ "tools": tools_json })),
@@ -268,15 +296,17 @@ async fn handle_tools_list(
     }
 }
 
-
 async fn handle_tools_call_stateless(
     state: ServerState,
     workspace_path: Option<std::path::PathBuf>,
     rust_analyzer_path: Option<String>,
     request: JsonRpcRequest,
 ) -> JsonRpcResponse {
-    debug!("Handling tools/call request (stateless) with workspace: {:?}, rust-analyzer: {:?}", workspace_path, rust_analyzer_path);
-    
+    debug!(
+        "Handling tools/call request (stateless) with workspace: {:?}, rust-analyzer: {:?}",
+        workspace_path, rust_analyzer_path
+    );
+
     // Check if workspace path was provided
     let workspace_path = match workspace_path {
         Some(path) => path,
@@ -293,7 +323,7 @@ async fn handle_tools_call_stateless(
             };
         }
     };
-    
+
     let params = match request.params {
         Some(p) => p,
         None => {
@@ -309,7 +339,7 @@ async fn handle_tools_call_stateless(
             };
         }
     };
-    
+
     let tool_name = match params.get("name").and_then(|n| n.as_str()) {
         Some(name) => name,
         None => {
@@ -325,19 +355,21 @@ async fn handle_tools_call_stateless(
             };
         }
     };
-    
+
     let tool_args = params.get("arguments").cloned().unwrap_or(json!({}));
-    
+
     // Call the tool using stateless method
-    match state.server.call_tool_stateless(workspace_path, rust_analyzer_path, tool_name, tool_args).await {
-        Ok(result) => {
-            JsonRpcResponse {
-                jsonrpc: "2.0".to_string(),
-                result: Some(result),
-                error: None,
-                id: request.id,
-            }
-        }
+    match state
+        .server
+        .call_tool_stateless(workspace_path, rust_analyzer_path, tool_name, tool_args)
+        .await
+    {
+        Ok(result) => JsonRpcResponse {
+            jsonrpc: "2.0".to_string(),
+            result: Some(result),
+            error: None,
+            id: request.id,
+        },
         Err(e) => {
             error!("Tool execution failed: {}", e);
             JsonRpcResponse {
@@ -345,7 +377,7 @@ async fn handle_tools_call_stateless(
                 result: None,
                 error: Some(JsonRpcError {
                     code: -32603,
-                    message: format!("Tool execution failed: {}", e),
+                    message: format!("Tool execution failed: {e}"),
                     data: None,
                 }),
                 id: request.id,
