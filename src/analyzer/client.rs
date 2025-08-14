@@ -31,6 +31,7 @@ pub struct RustAnalyzerClient {
     request_id: u64,
     initialized: bool,
     workspace_path: Option<PathBuf>,
+    rust_analyzer_path: Option<String>,
 }
 
 impl Default for RustAnalyzerClient {
@@ -47,6 +48,7 @@ impl RustAnalyzerClient {
             request_id: 0,
             initialized: false,
             workspace_path: None,
+            rust_analyzer_path: None,
         }
     }
     
@@ -57,13 +59,30 @@ impl RustAnalyzerClient {
             request_id: 0,
             initialized: false,
             workspace_path: Some(workspace_path),
+            rust_analyzer_path: None,
+        }
+    }
+    
+    pub fn with_workspace_and_path(workspace_path: PathBuf, rust_analyzer_path: String) -> Self {
+        debug!("Creating new RustAnalyzerClient with workspace: {:?} and rust-analyzer: {}", workspace_path, rust_analyzer_path);
+        Self {
+            process: None,
+            request_id: 0,
+            initialized: false,
+            workspace_path: Some(workspace_path),
+            rust_analyzer_path: Some(rust_analyzer_path),
         }
     }
 
     #[instrument(skip(self))]
     pub async fn start(&mut self) -> Result<()> {
         info!("Starting rust-analyzer process");
-        let rust_analyzer_path = get_rust_analyzer_path();
+        let rust_analyzer_path = if let Some(ref path) = self.rust_analyzer_path {
+            info!("Using custom rust-analyzer path: {}", path);
+            path.clone()
+        } else {
+            get_rust_analyzer_path()
+        };
 
         // Check if rust-analyzer exists
         if !std::path::Path::new(&rust_analyzer_path).exists() {

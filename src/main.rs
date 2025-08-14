@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::Parser;
 use rmcp::{ServiceExt, transport::stdio};
 use rustmcp::server::RustMcpServer;
-use rustmcp::transport::{HttpServer, HttpServerConfig, HttpMcpServer};
+use rustmcp::transport::{HttpServer, HttpServerConfig, HttpMcpServer, HttpMcpMultiServer};
 use tokio::net::TcpListener;
 use tracing::{info, debug, error};
 use tracing_subscriber::{EnvFilter, fmt};
@@ -11,7 +11,7 @@ use tracing_subscriber::{EnvFilter, fmt};
 #[command(author, version, about = "Rust MCP Server with rust-analyzer integration")]
 struct Args {
     /// Transport type to use
-    #[arg(short, long, default_value = "tcp", help = "Transport type: tcp, http, http-mcp, or stdio")]
+    #[arg(short, long, default_value = "tcp", help = "Transport type: tcp, http, http-mcp, http-mcp-multi, or stdio")]
     transport: String,
     
     /// TCP port to listen on (only used for TCP transport)
@@ -50,9 +50,10 @@ async fn main() -> Result<()> {
         "tcp" => run_tcp_server(&args.bind, args.port, args.workspace).await,
         "http" => run_http_server(&args.bind, args.port).await,
         "http-mcp" => run_http_mcp_server(&args.bind, args.port, args.workspace).await,
+        "http-mcp-multi" => run_http_mcp_multi_server(&args.bind, args.port).await,
         "stdio" => run_stdio_server(args.workspace).await,
         _ => {
-            error!("Unknown transport type: {}. Use 'tcp', 'http', 'http-mcp', or 'stdio'", args.transport);
+            error!("Unknown transport type: {}. Use 'tcp', 'http', 'http-mcp', 'http-mcp-multi', or 'stdio'", args.transport);
             std::process::exit(1);
         }
     }
@@ -75,6 +76,13 @@ async fn run_http_mcp_server(bind_addr: &str, port: u16, workspace: Option<Strin
         info!("Using workspace: {}", ws);
     }
     let server = HttpMcpServer::new(bind_addr.to_string(), port, workspace);
+    server.run().await
+}
+
+async fn run_http_mcp_multi_server(bind_addr: &str, port: u16) -> Result<()> {
+    info!("Starting multi-workspace MCP-over-HTTP server");
+    info!("Clients can specify their workspace via rootUri in the initialize request");
+    let server = HttpMcpMultiServer::new(bind_addr.to_string(), port);
     server.run().await
 }
 
