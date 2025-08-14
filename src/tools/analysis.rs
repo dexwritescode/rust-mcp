@@ -2,6 +2,7 @@ use crate::analyzer::RustAnalyzerClient;
 use crate::tools::types::ToolResult;
 use anyhow::Result;
 use serde_json::{Value, json};
+use tracing::info;
 
 pub async fn find_definition_impl(
     args: Value,
@@ -89,6 +90,28 @@ pub async fn get_diagnostics_impl(
         content: vec![
             json!({
                 "type": "text",
+                "text": result
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        ],
+    })
+}
+
+pub async fn get_analysis_stats_impl(
+    _args: Value,
+    analyzer: &mut RustAnalyzerClient,
+) -> Result<ToolResult> {
+    info!("Getting rust-analyzer analysis stats");
+    
+    // Get analyzer status to check indexing progress
+    let result = analyzer.get_analyzer_status().await?;
+    
+    Ok(ToolResult {
+        content: vec![
+            json!({
+                "type": "text",  
                 "text": result
             })
             .as_object()
